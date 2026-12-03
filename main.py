@@ -1,119 +1,123 @@
 #!/usr/bin/env python3
-"""news-image-20261203 entry program.
+"""Validate the shipped entry.png and stage its exact bytes to the output dir.
 
-Validates the shipped poster (entry.png, drawn by the build session) and
-stages its exact bytes to the output directory as entry.png. The poster is
-checked, never redrawn, so the graded output is deterministic: the same
-bytes in, the same bytes out, every run.
+Python 3.13, standard library only. No network access. Deterministic:
+the staged file is a byte-for-byte copy of entry.png, so repeated runs
+produce identical output.
 """
 
 import os
 import struct
 import sys
 import zlib
+from pathlib import Path
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-MAX_BYTES = 1 << 20          # 1 MiB
+MAX_SIZE = 1 << 20
 EXPECTED_WIDTH = 1024
 EXPECTED_HEIGHT = 1024
-
-# bytes per pixel for the colour types we accept (bit depth 8 only)
-_BYTES_PER_PIXEL = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+EXPECTED_BIT_DEPTH = 8
+# Colour type -> bytes per pixel (8-bit depth only).
+CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
 
 def fail(message):
-    print("main.py: " + message, file=sys.stderr)
-    raise SystemExit(1)
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 def read_chunks(data):
-    """Yield (type, payload) for every chunk after the signature."""
-    offset = len(PNG_SIGNATURE)
-    while offset < len(data):
-        if offset + 8 > len(data):
-            fail("truncated chunk header at offset %d" % offset)
-        (length,) = struct.unpack(">I", data[offset:offset + 4])
-        ctype = data[offset + 4:offset + 8]
-        start = offset + 8
-        end = start + length
-        if end + 4 > len(data):
-            fail("chunk %r overruns the file" % ctype.decode("latin-1"))
-        payload = data[start:end]
-        (stored_crc,) = struct.unpack(">I", data[end:end + 4])
+    """Yield (chunk_type, chunk_data) for each chunk after the signature."""
+    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
+        fail("not a PNG file (bad signature)")
+    pos = 8
+    chunks = []
+    while pos < len(data):
+        if pos + 8 > len(data):
+            fail("truncated chunk header")
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 8 + length + 4
+        if end > len(data):
+            fail(f"truncated chunk {ctype!r}")
+        payload = data[pos + 8:pos + 8 + length]
+        stored_crc = struct.unpack(">I", data[pos + 8 + length:end])[0]
         actual_crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
         if stored_crc != actual_crc:
-            fail("chunk %r has a bad CRC" % ctype.decode("latin-1"))
-        yield ctype, payload
-        offset = end + 4
-        if ctype == b"IEND":
-            break
+            fail(f"bad CRC in chunk {ctype!r}")
+        chunks.append((ctype, payload))
+        pos = end
+    if pos != len(data):
+        fail("trailing bytes after IEND")
+    return chunks
 
 
 def validate(data):
-    if len(data) > MAX_BYTES:
-        fail("entry.png is %d bytes, over the 1 MiB cap" % len(data))
-    if data[:8] != PNG_SIGNATURE:
-        fail("entry.png does not start with the PNG signature")
-    chunks = list(read_chunks(data))
-    types = [c for c, _ in chunks]
-    if not types or types[0] != b"IHDR":
+    """Validate the PNG against the competition contract."""
+    if len(data) > MAX_SIZE:
+        fail(f"entry.png is {len(data)} bytes, over the 1 MiB limit")
+    chunks = read_chunks(data)
+    if not chunks or chunks[0][0] != b"IHDR":
         fail("first chunk is not IHDR")
-    if b"IEND" not in types:
-        fail("no IEND chunk")
     ihdr = chunks[0][1]
     if len(ihdr) != 13:
-        fail("IHDR is %d bytes, expected 13" % len(ihdr))
-    width, height, depth, colour, compression, filtering, interlace = struct.unpack(">IIBBBBB", ihdr)
-    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-        fail("image is %dx%d, expected %dx%d" % (width, height, EXPECTED_WIDTH, EXPECTED_HEIGHT))
-    if depth != 8:
-        fail("bit depth %d, expected 8" % depth)
-    if colour not in _BYTES_PER_PIXEL:
-        fail("colour type %d is not one this entry accepts" % colour)
-    if compression != 0 or filtering != 0:
-        fail("unexpected compression/filter method in IHDR")
+        fail(f"IHDR is {len(ihdr)} bytes, expected 13")
+    width, height, bit_depth, colour_type, compression, filter_method, interlace = (
+        struct.unpack(">IIBBBBB", ihdr)
+    )
+    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
+        fail(f"image is {width}x{height}, expected 1024x1024")
+    if bit_depth != EXPECTED_BIT_DEPTH:
+        fail(f"bit depth is {bit_depth}, expected 8")
+    if colour_type not in CHANNELS:
+        fail(f"unsupported colour type {colour_type}")
+    if compression != 0:
+        fail(f"compression method is {compression}, expected 0")
+    if filter_method != 0:
+        fail(f"filter method is {filter_method}, expected 0")
     if interlace not in (0, 1):
-        fail("unexpected interlace method %d" % interlace)
-    if b"IDAT" not in types:
-        fail("no IDAT chunk")
-    verify_pixel_data(chunks, width, height, colour)
-    return width, height, colour
-
-
-def verify_pixel_data(chunks, width, height, colour):
-    """Decompress the IDAT stream and check its length matches the header.
-
-    A PNG whose CRCs pass can still carry a truncated or corrupt pixel
-    stream; inflating it and comparing the raw scanline length against what
-    the IHDR geometry implies catches that before the file is staged.
-    """
-    raw = b"".join(payload for ctype, payload in chunks if ctype == b"IDAT")
+        fail(f"interlace method is {interlace}, expected 0 or 1")
+    if not any(ctype == b"IDAT" for ctype, _ in chunks):
+        fail("no IDAT chunk found")
+    if chunks[-1][0] != b"IEND":
+        fail("last chunk is not IEND")
+    idat = b"".join(payload for ctype, payload in chunks if ctype == b"IDAT")
     try:
-        pixels = zlib.decompress(raw)
+        raw = zlib.decompress(idat)
     except zlib.error as exc:
-        fail("IDAT stream does not inflate: %s" % exc)
-    expected = height * (1 + width * _BYTES_PER_PIXEL[colour])
-    if len(pixels) != expected:
-        fail("inflated pixel data is %d bytes, expected %d" % (len(pixels), expected))
+        fail(f"IDAT stream does not inflate: {exc}")
+    expected_raw = height * (1 + width * CHANNELS[colour_type])
+    if len(raw) != expected_raw:
+        fail(f"inflated IDAT is {len(raw)} bytes, expected {expected_raw}")
+    return width, height
+
+
+def output_dir():
+    """Resolve the output directory: $MAKEFUN_OUTPUT_DIR, else $OUTPUT_DIR,
+    else argv[1], else /output."""
+    for var in ("MAKEFUN_OUTPUT_DIR", "OUTPUT_DIR"):
+        value = os.environ.get(var)
+        if value:
+            return Path(value)
+    if len(sys.argv) > 1:
+        return Path(sys.argv[1])
+    return Path("/output")
 
 
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    source = os.path.join(here, "entry.png")
-    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.environ.get("OUTPUT_DIR")
-    if not outdir and len(sys.argv) > 1:
-        outdir = sys.argv[1]
-    if not outdir:
-        outdir = "/output"
-    with open(source, "rb") as handle:
-        data = handle.read()
-    validate(data)
-    os.makedirs(outdir, exist_ok=True)
-    target = os.path.join(outdir, "entry.png")
-    with open(target, "wb") as handle:
-        handle.write(data)
-    print("main.py: staged %d bytes to %s" % (len(data), target))
+    here = Path(__file__).resolve().parent
+    source = here / "entry.png"
+    if not source.is_file():
+        fail(f"entry.png not found next to main.py ({source})")
+    data = source.read_bytes()
+    width, height = validate(data)
+    out = output_dir()
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "entry.png"
+    target.write_bytes(data)
+    print(f"staged {len(data)} bytes to {target} ({width}x{height})")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
